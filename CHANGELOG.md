@@ -30,6 +30,20 @@ v0.0.x decision log for the reasoning.
   A symbolic link whose own name is valid but whose target is not is refused
   too; that case previously slipped the preflight and failed mid-write.
 
+### Security
+
+- Offsite SFTP connections no longer offer any SSH algorithm built on SHA-1
+  or MD5 — the three SHA-1 key exchanges, the `ssh-rsa` and `ssh-dss`
+  host-key signatures, and the SHA-1 and MD5 message checks — and they ask for
+  ciphers with a 256-bit key first, so a server that supports AES-256 now uses
+  it on every host. Previously Pontifex offered everything its SSH library
+  supports, and whether a connection used AES-128 or AES-256 depended on which
+  crypto extensions the host had. A server that offers only the retired
+  algorithms is now refused during the opening handshake, before any password
+  or key is used, with a message naming the cause; there is no setting to
+  allow them. Pinned host-key fingerprints are unaffected, and so is any
+  modern SSH server.
+
 ## [1.3.0] — 2026-11-26 — Verify answers for the server, not just the file
 
 ### Fixed

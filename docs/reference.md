@@ -524,6 +524,21 @@ Host keys are pinned and verified **before** authentication, so credentials
 never reach an unverified server. Comparison is constant-time. Credentials
 come from a named environment variable, never a flag value.
 
+The connection offers no SSH algorithm built on SHA-1 or MD5. Three key
+exchanges (`diffie-hellman-group1-sha1`, `diffie-hellman-group14-sha1`,
+`diffie-hellman-group-exchange-sha1`), two host-key signatures (`ssh-rsa`,
+`ssh-dss`) and five message checks (`hmac-sha1`, `hmac-sha1-96`,
+`hmac-sha1-etm@openssh.com`, `hmac-md5`, `hmac-md5-96`) are removed from the
+list the SSH library would otherwise offer, and nothing else is. Ciphers with
+a 256-bit key are asked for first — `aes256-gcm@openssh.com`, then
+`aes256-ctr`, then `chacha20-poly1305@openssh.com` — so any server that
+supports one of them uses it; AES-128 stays available after them, for a
+server that supports nothing stronger. A server with no algorithm left in
+common is refused during the opening handshake, before any password or key
+is used. An RSA host key still works: the `rsa-sha2-256` and `rsa-sha2-512`
+signatures use the same key as `ssh-rsa`, so a pinned fingerprint does not
+change. See ADR 0017's 2026-12-08 revision.
+
 An upload writes to a temporary remote name first (`<archive>.wpmig.part`)
 and renames it into place only once the transfer has completed and the
 destination's own reported size matches the local file. A killed or

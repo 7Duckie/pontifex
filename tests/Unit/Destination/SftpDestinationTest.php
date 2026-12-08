@@ -11,6 +11,7 @@ namespace Pontifex\Tests\Unit\Destination;
 
 use Mockery;
 use phpseclib3\Net\SFTP;
+use phpseclib3\Net\SSH2;
 use Pontifex\Destination\DestinationException;
 use Pontifex\Destination\SftpDestination;
 use Pontifex\Tests\TestCase;
@@ -35,6 +36,11 @@ use ReflectionProperty;
  * ({@see self::destination_with()}), the same seeding-private-state pattern
  * FileWriterTest uses elsewhere in this suite, so connect() itself is never
  * exercised and no real network attempt is ever made.
+ *
+ * The SSH algorithm preference list ({@see SftpDestination::preferred_algorithms()})
+ * is tested here offline, because it is pure. The refusal message connect()
+ * raises when a server shares no algorithm with it needs a real server, and
+ * is proven by the SFTP sidecar drill.
  */
 final class SftpDestinationTest extends TestCase {
 
@@ -92,6 +98,17 @@ final class SftpDestinationTest extends TestCase {
 	}
 
 	/**
+	 * Invoke the private static preferred_algorithms() via reflection.
+	 *
+	 * @return array<string, mixed> The preference list phpseclib is given.
+	 */
+	private function preferred_algorithms(): array {
+		$method = new ReflectionMethod( SftpDestination::class, 'preferred_algorithms' );
+
+		return $method->invoke( null );
+	}
+
+	/**
 	 * Build an SftpDestination with a connection double injected directly.
 	 *
 	 * The constructor's own connection parameters are never actually used to
@@ -143,6 +160,140 @@ final class SftpDestinationTest extends TestCase {
 	 */
 	public function test_returns_empty_for_an_unparseable_blob(): void {
 		$this->assertSame( '', $this->fingerprint_of( 'ssh-ed25519 !!!not-base64!!!' ) );
+	}
+
+	// -------------------------------------------------------------------
+	// preferred_algorithms() — the SSH algorithm policy (ADR 0017, 2026-12-08)
+	// -------------------------------------------------------------------
+
+	/**
+	 * Nothing built on SHA-1 or MD5 is offered anywhere in the list.
+	 *
+	 * The oracle is a regular expression written here, independent of the
+	 * production constants, so a name missing from those constants would still
+	 * be caught. `ssh-rsa` and `ssh-dss` carry no "sha1" in their names, so they
+	 * are checked by name as well.
+	 *
+	 * @return void
+	 */
+	public function test_preferences_offer_nothing_built_on_sha1_or_md5(): void {
+		$preferred = $this->preferred_algorithms();
+
+		$groups = array(
+			'kex'                  => $preferred['kex'],
+			'hostkey'              => $preferred['hostkey'],
+			'client_to_server mac' => $preferred['client_to_server']['mac'],
+			'server_to_client mac' => $preferred['server_to_client']['mac'],
+		);
+		foreach ( $groups as $label => $names ) {
+			foreach ( $names as $name ) {
+				$this->assertDoesNotMatchRegularExpression( '/sha1|md5/i', $name, sprintf( 'The %s list must not offer "%s".', $label, $name ) );
+			}
+		}
+
+		$this->assertNotContains( 'ssh-rsa', $preferred['hostkey'] );
+		$this->assertNotContains( 'ssh-dss', $preferred['hostkey'] );
+	}
+
+	/**
+	 * Exactly the refused names are removed from phpseclib's lists, and nothing
+	 * else — pinning the approved scope, so nothing beyond SHA-1 and MD5 is
+	 * dropped by accident.
+	 *
+	 * @return void
+	 */
+	public function test_preferences_remove_exactly_the_refused_names(): void {
+		$preferred = $this->preferred_algorithms();
+
+		$removed_kex = array_values( array_diff( SSH2::getSupportedKEXAlgorithms(), $preferred['kex'] ) );
+		$removed_key = array_values( array_diff( SSH2::getSupportedHostKeyAlgorithms(), $preferred['hostkey'] ) );
+		$removed_mac = array_values( array_diff( SSH2::getSupportedMACAlgorithms(), $preferred['client_to_server']['mac'] ) );
+
+		$expected_kex = array( 'diffie-hellman-group-exchange-sha1', 'diffie-hellman-group1-sha1', 'diffie-hellman-group14-sha1' );
+		$expected_key = array( 'ssh-dss', 'ssh-rsa' );
+		$expected_mac = array( 'hmac-md5', 'hmac-md5-96', 'hmac-sha1', 'hmac-sha1-96', 'hmac-sha1-etm@openssh.com' );
+
+		sort( $removed_kex );
+		sort( $removed_key );
+		sort( $removed_mac );
+		sort( $expected_kex );
+		sort( $expected_key );
+		sort( $expected_mac );
+
+		$this->assertSame( $expected_kex, $removed_kex );
+		$this->assertSame( $expected_key, $removed_key );
+		$this->assertSame( $expected_mac, $removed_mac );
+		$this->assertSame( $preferred['client_to_server']['mac'], $preferred['server_to_client']['mac'] );
+	}
+
+	/**
+	 * The 256-bit ciphers lead, in the stated order, and no cipher is removed:
+	 * the sorted list equals everything phpseclib supports, and both
+	 * directions are identical.
+	 *
+	 * @return void
+	 */
+	public function test_preferences_lead_with_256_bit_ciphers_and_remove_no_cipher(): void {
+		$preferred = $this->preferred_algorithms();
+		$crypt     = $preferred['client_to_server']['crypt'];
+
+		$this->assertSame(
+			array( 'aes256-gcm@openssh.com', 'aes256-ctr', 'chacha20-poly1305@openssh.com' ),
+			array_slice( $crypt, 0, 3 )
+		);
+
+		$supported = SSH2::getSupportedEncryptionAlgorithms();
+		$sorted    = $crypt;
+		sort( $sorted );
+		sort( $supported );
+
+		$this->assertSame( $supported, $sorted, 'Reordering the ciphers must not drop or add any.' );
+		$this->assertSame( $crypt, $preferred['server_to_client']['crypt'] );
+	}
+
+	/**
+	 * AES-256 leads even on a host where phpseclib would lead with AES-128.
+	 *
+	 * Restricting phpseclib to its OpenSSL (GCM) engine reproduces a host whose
+	 * libsodium cannot do AES-GCM, where phpseclib's own order starts with
+	 * `aes128-gcm@openssh.com`. The precondition is asserted first so the test
+	 * cannot pass for the wrong reason. The engine is a static, so it is put
+	 * back in a finally block.
+	 *
+	 * @return void
+	 */
+	public function test_preferences_lead_with_aes256_even_where_phpseclib_leads_with_aes128(): void {
+		try {
+			SSH2::setCryptoEngine( 'OpenSSL (GCM)' );
+
+			$this->assertSame(
+				'aes128-gcm@openssh.com',
+				SSH2::getSupportedEncryptionAlgorithms()[0],
+				'Precondition: with the OpenSSL (GCM) engine phpseclib should list AES-128-GCM first.'
+			);
+
+			$preferred = $this->preferred_algorithms();
+
+			$this->assertSame( 'aes256-gcm@openssh.com', $preferred['client_to_server']['crypt'][0] );
+			$this->assertSame( 'aes256-gcm@openssh.com', $preferred['server_to_client']['crypt'][0] );
+		} finally {
+			SSH2::setCryptoEngine( false );
+		}
+	}
+
+	/**
+	 * The installed phpseclib accepts the list: setPreferredAlgorithms() throws on any name
+	 * the installed library does not support, so not throwing proves every name
+	 * is real. The SFTP constructor is lazy, so no network is touched.
+	 *
+	 * @return void
+	 */
+	public function test_phpseclib_accepts_the_preference_list(): void {
+		$sftp = new SFTP( 'sftp.example.test', 22 );
+
+		$sftp->setPreferredAlgorithms( $this->preferred_algorithms() );
+
+		$this->addToAssertionCount( 1 );
 	}
 
 	// -------------------------------------------------------------------

@@ -10,7 +10,9 @@ declare(strict_types=1);
 namespace Pontifex\Destination;
 
 use phpseclib3\Crypt\PublicKeyLoader;
+use phpseclib3\Exception\NoSupportedAlgorithmsException;
 use phpseclib3\Net\SFTP;
+use phpseclib3\Net\SSH2;
 use Throwable;
 
 /**
@@ -69,6 +71,67 @@ final class SftpDestination implements DestinationAdapter {
 	 * @var string
 	 */
 	private const TEMP_DOWNLOAD_SUFFIX = '.part';
+
+	/**
+	 * Key exchanges Pontifex never offers, because they hash with SHA-1.
+	 *
+	 * These are removed from the list phpseclib would otherwise offer, and
+	 * nothing else is: see {@see self::preferred_algorithms()} and the
+	 * 2026-12-08 revision of ADR 0017.
+	 *
+	 * @var array<int, string>
+	 */
+	private const REFUSED_KEX_ALGORITHMS = array(
+		'diffie-hellman-group1-sha1',
+		'diffie-hellman-group14-sha1',
+		'diffie-hellman-group-exchange-sha1',
+	);
+
+	/**
+	 * Host-key signature algorithms Pontifex never offers.
+	 *
+	 * `ssh-rsa` is an RSA signature over SHA-1, and `ssh-dss` is DSA, which SSH
+	 * defines over SHA-1. Removing `ssh-rsa` does not stop an RSA host key
+	 * working: `rsa-sha2-256` and `rsa-sha2-512` sign with the same key, so a
+	 * pinned fingerprint is unchanged. See the 2026-12-08 revision of ADR 0017.
+	 *
+	 * @var array<int, string>
+	 */
+	private const REFUSED_HOST_KEY_ALGORITHMS = array(
+		'ssh-rsa',
+		'ssh-dss',
+	);
+
+	/**
+	 * Message-check (MAC) algorithms Pontifex never offers: the SHA-1 and MD5 ones.
+	 *
+	 * @var array<int, string>
+	 */
+	private const REFUSED_MAC_ALGORITHMS = array(
+		'hmac-sha1',
+		'hmac-sha1-96',
+		'hmac-sha1-etm@openssh.com',
+		'hmac-md5',
+		'hmac-md5-96',
+	);
+
+	/**
+	 * The 256-bit-key ciphers asked for first, on every host, in this order.
+	 *
+	 * The order phpseclib uses by default depends on the host's crypto engines,
+	 * and puts `aes128-gcm@openssh.com` first where libsodium cannot do AES-GCM, so the
+	 * preference is stated here rather than inherited. `chacha20-poly1305`
+	 * comes after `aes256-ctr` because phpseclib runs it only in pure PHP,
+	 * which is far slower for a large archive. AES-128 is not removed — it
+	 * follows these — because it is not broken; preferring AES-256 is a margin.
+	 *
+	 * @var array<int, string>
+	 */
+	private const PREFERRED_CIPHERS = array(
+		'aes256-gcm@openssh.com',
+		'aes256-ctr',
+		'chacha20-poly1305@openssh.com',
+	);
 
 	/**
 	 * The server hostname.
@@ -596,7 +659,10 @@ final class SftpDestination implements DestinationAdapter {
 	 * Open, host-key-verify, and authenticate the connection, caching it.
 	 *
 	 * The host key is checked *before* any credential is sent: a mismatch, or an
-	 * unpinned key without the insecure opt-in, is refused.
+	 * unpinned key without the insecure opt-in, is refused. The algorithm
+	 * preferences ({@see self::preferred_algorithms()}) are applied before the
+	 * host key is read, and a server sharing none of them is refused before any
+	 * credential is sent.
 	 *
 	 * @return SFTP The live, authenticated connection.
 	 * @throws DestinationException If the host key, connection, or authentication is rejected.
@@ -608,10 +674,14 @@ final class SftpDestination implements DestinationAdapter {
 
 		try {
 			$sftp = new SFTP( $this->host, $this->port );
+			$sftp->setPreferredAlgorithms( self::preferred_algorithms() );
 			$this->verify_host_key( $sftp );
 			$this->authenticate( $sftp );
 		} catch ( DestinationException $e ) {
 			throw $e;
+		} catch ( NoSupportedAlgorithmsException $e ) {
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Host and underlying error reported for diagnostic context; exception path, not HTML output.
+			throw new DestinationException( sprintf( 'The SFTP destination "%1$s" was reached, but it offers no connection algorithm Pontifex accepts (%2$s). Pontifex does not use SSH algorithms built on SHA-1 or MD5, so a server limited to those is refused. No password or key was sent: the connection stopped during the opening handshake. Update the SSH server at "%1$s", or enable a modern key exchange, host key and message check in its configuration.', $this->host, $e->getMessage() ) );
 		} catch ( Throwable $e ) {
 			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Host and underlying error reported for diagnostic context; exception path, not HTML output.
 			throw new DestinationException( sprintf( 'The SFTP destination "%s" could not be reached: %s', $this->host, $e->getMessage() ) );
@@ -619,6 +689,51 @@ final class SftpDestination implements DestinationAdapter {
 
 		$this->connection = $sftp;
 		return $sftp;
+	}
+
+	/**
+	 * Build the algorithm preference list handed to phpseclib.
+	 *
+	 * In plain English: phpseclib knows which SSH algorithms it can speak, and
+	 * this takes that list, removes the names Pontifex refuses (the SHA-1 and
+	 * MD5 ones), and moves the 256-bit-key ciphers to the front. Everything
+	 * else keeps phpseclib's own order. Compression is deliberately not set.
+	 *
+	 * The list is derived from phpseclib's supported lists rather than typed
+	 * out in full for two reasons. `setPreferredAlgorithms()` throws on any
+	 * name the installed phpseclib does not support, and a later phpseclib that
+	 * adds an algorithm — a post-quantum hybrid key exchange such as
+	 * `mlkem768x25519-sha256` is the one that matters — is then offered with no
+	 * code change. The ciphers are promoted by exact name, never by matching on
+	 * text: "contains 256" would also promote `arcfour256` (RC4).
+	 *
+	 * Two limits this cannot close, both recorded in ADR 0017's 2026-12-08
+	 * revision. (a) Logging in with an RSA key: when a server rejects the
+	 * `rsa-sha2-*` login signature, phpseclib retries with `ssh-rsa` (SHA-1)
+	 * itself, outside this list; current OpenSSH refuses that retry. (b)
+	 * Setting cipher preferences switches off phpseclib's workaround for
+	 * TurboFTP's faulty AES-GCM, so such a server may fail — loudly.
+	 *
+	 * @return array{kex: list<string>, hostkey: list<string>, client_to_server: array{crypt: list<string>, mac: list<string>}, server_to_client: array{crypt: list<string>, mac: list<string>}}
+	 */
+	private static function preferred_algorithms(): array {
+		$supported_ciphers = SSH2::getSupportedEncryptionAlgorithms();
+		$leading_ciphers   = array_values( array_intersect( self::PREFERRED_CIPHERS, $supported_ciphers ) );
+		$ciphers           = array_merge( $leading_ciphers, array_values( array_diff( $supported_ciphers, $leading_ciphers ) ) );
+		$macs              = array_values( array_diff( SSH2::getSupportedMACAlgorithms(), self::REFUSED_MAC_ALGORITHMS ) );
+
+		return array(
+			'kex'              => array_values( array_diff( SSH2::getSupportedKEXAlgorithms(), self::REFUSED_KEX_ALGORITHMS ) ),
+			'hostkey'          => array_values( array_diff( SSH2::getSupportedHostKeyAlgorithms(), self::REFUSED_HOST_KEY_ALGORITHMS ) ),
+			'client_to_server' => array(
+				'crypt' => $ciphers,
+				'mac'   => $macs,
+			),
+			'server_to_client' => array(
+				'crypt' => $ciphers,
+				'mac'   => $macs,
+			),
+		);
 	}
 
 	/**
