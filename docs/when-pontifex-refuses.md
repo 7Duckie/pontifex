@@ -1118,6 +1118,30 @@ your configuration. That pins whatever just answered, which is exactly what an
 attacker would want. And `--insecure-host-key` switches off this protection
 permanently, for every future upload of your entire database.
 
+### "offers no connection algorithm Pontifex accepts"
+
+**Protecting you.** The SSH server at your destination offers only algorithms
+Pontifex refuses — in practice, ones built on SHA-1 or MD5, which an old or
+unmaintained server may still be limited to. Pontifex stopped offering them so
+that a copy of your whole database is never sent over a connection protected
+by them.
+
+The refusal happens during the opening handshake, before your password or key
+is used, so nothing has leaked.
+
+**What to do.** Update the SSH server: any OpenSSH released in the last ten
+years supports algorithms Pontifex accepts. If you cannot update it, enable a
+modern key exchange (such as `curve25519-sha256`), host key (such as
+`ssh-ed25519`) and message check (such as `hmac-sha2-256`) in its
+configuration. To see what the server offers today, run `ssh -vv user@host`
+from another machine and read the lines that follow
+`peer server KEXINIT proposal`.
+
+**What not to do.** Do not look for a setting that turns this off — there is
+none, by design. And moving the destination to another old server only moves
+the problem: the offsite copy is meant to be safe on the way there, not only
+once it arrives.
+
 ### "The upload to the destination failed … The local archive is still at …"
 
 Read the second half. **The backup succeeded; only the copy failed.** Do not

@@ -141,3 +141,55 @@ user's own credentials, only on the user's explicit `export --destination`
 command. SFTP is the minimal way to offer that (one pure-PHP library, no service,
 no SDK); the only stricter posture is local-only, where the plugin opens no socket
 and the user moves the archive themselves.
+
+## Revision (2026-12-08) — the SFTP connection refuses SHA-1 and MD5, and asks for 256-bit ciphers first
+
+An inventory of the project's public-key and legacy cryptography found that
+the SFTP adapter never chose its SSH algorithms, so it offered everything
+phpseclib supports: key exchanges, host-key signatures and message checks
+built on SHA-1 or MD5, and a cipher order that depends on which crypto engines
+the host has. Measured on phpseclib 3.0.58: with libsodium's AES-GCM
+available it lists `aes256-gcm@openssh.com` first, and restricted to its
+OpenSSL engine — the position of a host whose libsodium cannot do AES-GCM — it
+lists `aes128-gcm@openssh.com` first. 7Duckie's decision:
+
+- The adapter now hands phpseclib a preference list built from phpseclib's own
+  supported lists. It removes exactly three key exchanges
+  (`diffie-hellman-group1-sha1`, `diffie-hellman-group14-sha1`,
+  `diffie-hellman-group-exchange-sha1`), two host-key signatures (`ssh-rsa`,
+  `ssh-dss`) and five message checks (`hmac-sha1`, `hmac-sha1-96`,
+  `hmac-sha1-etm@openssh.com`, `hmac-md5`, `hmac-md5-96`), and nothing else.
+  Because the list is phpseclib's minus those names rather than a list typed
+  here, an algorithm a later phpseclib adds is offered with no code change —
+  and the one that matters is a post-quantum hybrid key exchange such as
+  `mlkem768x25519-sha256`, which OpenSSH 10 already uses by default and
+  phpseclib 3.0.58 does not yet implement.
+- Ciphers with a 256-bit key are asked for first, on every host:
+  `aes256-gcm@openssh.com`, then `aes256-ctr`, then
+  `chacha20-poly1305@openssh.com`. AES-128 is kept after them, not removed: it
+  is not broken, and NIST uses it as the benchmark for its first post-quantum
+  security category, so asking for AES-256 first is a safety margin, matching
+  the NSA's CNSA 2.0 suite. `chacha20-poly1305` comes after `aes256-ctr`
+  because phpseclib implements it only in pure PHP, which is far slower for a
+  large archive than AES through libsodium or OpenSSL.
+- There is no opt-out. A server with none of the remaining algorithms is
+  refused, with a message naming the cause, during the opening handshake —
+  before any credential is used.
+- Pinned host-key fingerprints are unaffected: `rsa-sha2-256` and
+  `rsa-sha2-512` sign with the same RSA key as `ssh-rsa`.
+
+Known limits, accepted:
+
+- **Logging in with an RSA key can still sign with SHA-1.** When a server does
+  not accept the `rsa-sha2-256` or `rsa-sha2-512` login signature, phpseclib
+  retries with `ssh-rsa` on its own, outside the preference list. Current
+  OpenSSH refuses that retry, so it can only succeed against a server old
+  enough to accept it.
+- **TurboFTP.** phpseclib switches off its built-in workaround for TurboFTP's
+  faulty AES-GCM whenever cipher preferences are set, so a TurboFTP server may
+  now fail during the connection. It fails loudly, never silently.
+- **This is not the post-quantum change itself.** The key exchange stays
+  classical until phpseclib offers a hybrid. Until then, `export --passphrase`
+  is what protects an offsite archive from traffic recorded today and
+  decrypted later: the archive is encrypted with AES-256-GCM under an
+  Argon2id-derived key before it reaches the connection.
